@@ -15,12 +15,12 @@ import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
-  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
+  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadFirstCallId, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
   runsOf, savePassRecord, sessionsOf, taskStops, updateSession, beginStage, endStage, loadStage, loadStagesOf, restartStage,
 } from "../data/task/index.ts";
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
-import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
+import { PARK_ELSEWHERE_RECHECK_MS, PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
 import { adoptCall, ASK_PROMPT, loadCalls, loadSessionParents, withdrawCalls } from "../data/runners/index.ts";
 import { liveBoundCalls, loadLastCallOf, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -109,6 +109,8 @@ export type TurnRequest = {
    * (src/build/workspace-call.ts), and waits in the queue for runner room as long as it takes, with no wait limit.
    */
   sibling?: { login: string };
+  /** A review's specialist pass (PassContext.turn), a sibling or not: never given back for room on another runner (rebindsWhenFull). */
+  pass?: true;
 };
 /**
  * A turn's prompt in place of its task's: a registered task prompt, one of its models, an effort (the prompt's when absent), and
@@ -774,7 +776,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
           };
           try {
             r = await deps.turn({
-              db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as: where?.as ?? as, ...(queued && { queued }), ...(adopt !== undefined && { adopt }), ...(fresh !== undefined && { fresh }),
+              db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as: where?.as ?? as, pass: true, ...(queued && { queued }), ...(adopt !== undefined && { adopt }), ...(fresh !== undefined && { fresh }),
               ...(input.reference && { reference: true }), ...(input.consumers?.length && { consumers: true }), ...(where && { sibling: { login: where.login } }),
             });
             break;
@@ -1429,12 +1431,13 @@ function turnLane(o: TurnRequest): { login: string; lane: ReturnType<typeof runL
 }
 
 /**
- * Whether a turn may go back while its bound runner is full and another login could take the task (giveBackCheck `elsewhere`): a
- * fresh first turn only, one that continues no harness session (no `resume`; an adopted call with no parent; `adoptedParent` is
- * undefined when that call could not be read), in a slot. Never a sibling pass, nor a call on the own or interactive lane. Pure.
+ * Whether a turn's queued call may go back while its bound runner is full and another login could take the task (giveBackCheck
+ * `elsewhere`): the run's first call only (`firstCallId`, task_runs.first_call_id, names no other call), so no work of the run is
+ * given up; one that continues no harness session (`call` has no parent; undefined when it could not be read), in a slot. Never a
+ * specialist pass, which its review would count as failed instead of binding it again, nor a call on the own or interactive lane. Pure.
  */
-export function rebindsWhenFull(o: Pick<TurnRequest, "resume" | "sibling" | "adopt">, lane: ReturnType<typeof runLane>, adoptedParent: number | null | undefined): boolean {
-  return o.resume === null && !o.sibling && lane === "slots" && (o.adopt === undefined || adoptedParent === null);
+export function rebindsWhenFull(o: Pick<TurnRequest, "pass" | "sibling">, lane: ReturnType<typeof runLane>, call: { id: number; parentId: number | null } | undefined, firstCallId: string | null): boolean {
+  return !o.pass && !o.sibling && lane === "slots" && call?.parentId === null && (firstCallId === null || firstCallId === String(call.id));
 }
 
 /** The workspace call one turn queues (a follow-up of `parent` when given): prompt, model, limits, servers and tools. */
@@ -1483,23 +1486,29 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   // A turn whose runner is in any other state at that limit (room but not taking it, or offline or not ready for under 2 minutes)
   // ends as NO_ROOM, its error naming that state; so does an own-lane call, which uses no slots. A sibling pass
   // sets no queue limit and waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
-  // A fresh first turn (rebindsWhenFull) needs no harness session on its runner: while that runner is full and another login could
-  // take the task now (roomElsewhere), it goes back after GIVE_BACK_AFTER_MS as GIVEN_BACK, without a cool-off, and is bound again.
-  const adoptedParent = o.adopt === undefined ? null : (await loadCalls(db, [Number(o.adopt)])).get(Number(o.adopt))?.parentId;
-  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane, TURN_QUEUE_WAIT_MS, rebindsWhenFull(o, lane, adoptedParent) ? roomElsewhere(db, o.task, login) : undefined);
+  // The run's first call, when fresh (rebindsWhenFull), needs no harness session on its runner: while that runner is full and
+  // another login could take the task now (roomElsewhere), it goes back after GIVE_BACK_AFTER_MS as GIVEN_BACK, without a
+  // cool-off, and is bound again. `rebinds`: whether that holds for the call waited on now.
+  let rebinds = false;
+  const room = roomElsewhere(db, o.task, login);
+  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane, TURN_QUEUE_WAIT_MS, async (nowMs) => rebinds && await room(nowMs));
   // A follow-up waits for its session's runner while that runner is connected, as long as a fresh call would: the fresh call is
   // bound to the same runner.
   // While the call waits for a Task Runner, or one runs it, its job may park (src/runner/park.ts): the call's end, its return to the
   // queue, or the task's stop wakes it, and the resumed run adopts the call (cutOff, or a pass's record). A queued call does not park
   // while the bound runner may be giving it back; it does while it waits for the known end of its runner's hold (giveBack.holding).
-  const wait = (callId: number) => {
+  // Nothing wakes a parked job when room opens on another runner, so one whose call may go back for that looks again sooner.
+  const wait = async (callId: number) => {
+    // Read for each call waited on: the fresh call after a refused or withdrawn resume may go back where the resume could not.
+    rebinds = rebindsWhenFull(o, lane, (await loadCalls(db, [callId])).get(callId), await loadFirstCallId(db, o.run.id));
+    const recheck = rebinds ? PARK_ELSEWHERE_RECHECK_MS : PARK_RECHECK_MS;
     const check = parkPoint([wakeKey.call(callId), wakeKey.task(o.task.id)]);
     return {
       log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack, stickyCap: false,
       ...(check && { park: async (due: number, leased?: boolean) => {
         if (leased) await check(Date.now() + PARK_LEASED_RECHECK_MS);
         // A held call wakes at its hold's end, so the give-back wait that follows counts from then, not from a later look.
-        else if (!giveBack.unable() || giveBack.holding()) await check(Math.min(due, Date.now() + PARK_RECHECK_MS, giveBack.holdEnd() ?? Infinity));
+        else if (!giveBack.unable() || giveBack.holding()) await check(Math.min(due, Date.now() + recheck, giveBack.holdEnd() ?? Infinity));
       } }),
     };
   };
@@ -1508,7 +1517,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
       id = Number(o.adopt);
       // Ended between the run's read of it and now: the try is retried after the infra backoff.
       if (!await adoptCall(db, id)) throw new InfraError("runner", `call ${id}, which the try had queued before the restart, ended before it was taken again`);
-      out = await awaitCall(db, id, wait(id));
+      out = await awaitCall(db, id, await wait(id));
     } else {
       // A resume the run's runner could never take (another login's session, a removed credential, a session past the runner's
       // keep) starts a fresh session at once instead of waiting in the queue first.
@@ -1518,7 +1527,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
       if (refusal !== null && o.askAgain) throw new InfraError("runner", `${REPORT_LOST} the session of call ${o.resume} cannot be resumed (${refusal}); the task tries again`);
       if (refusal !== null) console.log(`task ${o.task.id}: the turn starts a fresh session instead of resuming call ${o.resume}: ${refusal}`);
       id = refusal === null ? await queued(o.resume) : await queued(null, o.fresh);
-      out = await awaitCall(db, id, wait(id));
+      out = await awaitCall(db, id, await wait(id));
       if (out.state === "unclaimed" && o.resume !== null && refusal === null) {
         if (o.askAgain) throw new InfraError("runner", `${REPORT_LOST} call ${id}, which asked the session of call ${o.resume} for it again, was withdrawn (${out.why}); the task tries again`);
         const from = id;
@@ -1526,7 +1535,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
         console.log(`task ${o.task.id}: follow-up call ${from} was withdrawn (${out.why}); asked again as call ${id} in a fresh session`);
         // The run's first call is the one that ran, not the withdrawn one.
         await noteRun(db, o.run.id, { fellBack: { from: String(from), to: String(id) } });
-        out = await awaitCall(db, id, wait(id));
+        out = await awaitCall(db, id, await wait(id));
       }
     }
   } catch (e) {

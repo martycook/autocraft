@@ -76,14 +76,28 @@ both("a fresh first turn stays with its full runner while no other runner would 
   await kept("the other runner is full too");
 });
 
-test("only a fresh first turn in a slot may go back for room elsewhere: no follow-up, sibling pass, own or interactive lane, or adopted follow-up", () => {
-  const fresh = { resume: null };
-  assert.equal(rebindsWhenFull(fresh, "slots", null), true);
-  assert.equal(rebindsWhenFull({ resume: "12" }, "slots", null), false, "a follow-up's session lives on its runner");
-  assert.equal(rebindsWhenFull({ ...fresh, sibling: { login: "u1" } }, "slots", null), false);
-  assert.equal(rebindsWhenFull(fresh, "own", null), false);
-  assert.equal(rebindsWhenFull(fresh, "interactive", null), false);
-  assert.equal(rebindsWhenFull({ ...fresh, adopt: "7" }, "slots", null), true, "an adopted fresh call");
-  assert.equal(rebindsWhenFull({ ...fresh, adopt: "7" }, "slots", 6), false, "an adopted follow-up");
-  assert.equal(rebindsWhenFull({ ...fresh, adopt: "7" }, "slots", undefined), false, "an adopted call that could not be read");
+both("time on a full runner counts nothing toward the give-back wait of a runner that then stops taking calls", async ({ db }) => {
+  const { q, fullToken, at } = await world(db);
+  const check = giveBackCheck(db, "u0", ITEM.repo, turnTier(), "slots", HOLD, roomElsewhere(db, task, "u0"));
+  await at(NOW);
+  assert.equal(await check(NOW, 0), null);
+  const stopped = NOW + GIVE_BACK_AFTER_MS;
+  await q.run(q.k.updateTable("main.remote_helpers").set({ readiness: "paused" }).where("token_id", "=", fullToken));
+  await at(stopped);
+  assert.equal(await check(stopped, GIVE_BACK_AFTER_MS), null, "the runner has only just stopped taking calls");
+  await at(stopped + GIVE_BACK_AFTER_MS);
+  assert.match((await check(stopped + GIVE_BACK_AFTER_MS, 2 * GIVE_BACK_AFTER_MS)) ?? "", /can no longer take it \(not-ready\)/);
+});
+
+test("only a run's first call, fresh and in a slot, may go back for room elsewhere: no follow-up, later call, specialist pass, or own or interactive lane", () => {
+  const turn = {}, fresh = { id: 7, parentId: null };
+  assert.equal(rebindsWhenFull(turn, "slots", fresh, null), true);
+  assert.equal(rebindsWhenFull(turn, "slots", fresh, "7"), true, "the run's first call, also one taken back or replacing a follow-up");
+  assert.equal(rebindsWhenFull(turn, "slots", fresh, "6"), false, "a later call: the run's work so far would be given up");
+  assert.equal(rebindsWhenFull(turn, "slots", { id: 7, parentId: 6 }, "7"), false, "a follow-up's session lives on its runner");
+  assert.equal(rebindsWhenFull(turn, "slots", undefined, null), false, "a call that could not be read");
+  assert.equal(rebindsWhenFull({ pass: true }, "slots", fresh, "7"), false, "a sequential specialist pass");
+  assert.equal(rebindsWhenFull({ pass: true, sibling: { login: "u1" } }, "slots", fresh, null), false);
+  assert.equal(rebindsWhenFull(turn, "own", fresh, null), false);
+  assert.equal(rebindsWhenFull(turn, "interactive", fresh, null), false);
 });

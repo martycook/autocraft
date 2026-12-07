@@ -1,6 +1,6 @@
 // Task Runner routing for core tasks (design 3.1, "Where the model runs"), in one place: `runnerRoute` says what a queued
 // task of an item waits for (the facts), `routeTasks` binds queued tasks to logins in claim order (the claim), and
-// `giveBackCheck` says when a bound call's runner can no longer take it (or, for a fresh first turn, is full while another login
+// `giveBackCheck` says when a bound call's runner can no longer take it (or, for a run's first call, is full while another login
 // has room: `roomElsewhere`). Every task goes to a shared runner first. A person's
 // own `do`: a change to a runner whose user's settings take fix-up work unasked (not Manual only, repos and items fit), in one of
 // its slots, counting toward its Max calls at once; their question (a read-only `do`) to another user's free Interactive slot under
@@ -905,11 +905,12 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * For a turn queued for `login`'s runners: a check that returns why the call goes back (none of the login's runners can take
  * it: offline, not ready, quota-held, its harness login refreshing, not claiming, or without the turn's model; the readiness the
  * runner reports, also while it cools off, and not-ready for a cooled-off runner that reports ready) once that has
- * held for GIVE_BACK_AFTER_MS, else null. A full runner (`busy` or `at-limit`) keeps the call while no other runner could take its
- * task: a slot frees (the own lane is never full). With `elsewhere` (a fresh first turn in a slot, whose harness session needs no
- * runner of this login: src/task/session.ts rebindsWhenFull), a full runner is a reason too while `elsewhere` finds another login
- * that would take the task now (roomElsewhere): that starts the same GIVE_BACK_AFTER_MS wait, ended by a look that finds the
- * runner with room or no other login with room, and the give-back counts toward no cool-off. On
+ * held for GIVE_BACK_AFTER_MS, else null. Busy runners keep the call on every lane: a slot frees (the own lane is never full). With
+ * `elsewhere` (which finds room only for a run's first call, fresh and in a slot, whose harness session needs no runner of this
+ * login: src/task/session.ts rebindsWhenFull), a full runner (`busy` or `at-limit`) is a reason too while `elsewhere` finds another
+ * login that would take the task now (roomElsewhere): that starts a GIVE_BACK_AFTER_MS wait, ended by a look that finds the
+ * runner with room or no other login with room, and the give-back counts toward no cool-off. That wait and the one for a runner
+ * unable to take calls are separate: time in one counts nothing toward the other. On
  * the interactive lane a runner that no longer runs one, or a user who set their Interactive slots to 0, gives it back. A
  * runner refreshing its login or holding for its reserve (quota-held) with a known end (heldUntil) keeps the call instead, with
  * no give-back, while that end comes before the call's time in the queue (`queuedMs`, given to the check) reaches `holdMs`; at
@@ -939,11 +940,14 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
     const slotsFull = !st.ok && full(st.why);
     allFull = allFull && slotsFull && lane !== "own";
     last = st.ok || (slotsFull && lane === "own") ? "ok" : st.why;
+    const moved = moves;
     moves = !st.ok && (st.why === "busy" || st.why === "at-limit") && lane === "slots" && elsewhere !== undefined && await elsewhere(nowMs);
     why = st.ok || (full(st.why) && !moves) ? null : st.why;
     fault = !st.ok && st.fault ? st.fault : [];
     until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs) : null;
-    if (why === null) { since = null; ended = null; }
+    if (why === null || moves !== moved) since = null;
+    // A full runner takes calls again, so a hold before it is over.
+    if (why === null || moves) ended = null;
   };
   return Object.assign(async (nowMs: number, queuedMs = 0) => {
     if (nowMs - checked >= GIVE_BACK_CHECK_MS) await look(nowMs);
