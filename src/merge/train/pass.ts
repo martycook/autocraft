@@ -17,16 +17,16 @@ import { ownerOf } from "../../owners.ts";
 import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES } from "../../stages/registry.ts";
 import { BatchGit } from "../batch-git.ts";
 import { queueAuthors } from "./authors.ts";
-import { buildBurst, fixesOf, type BurstCar } from "./build.ts";
-import { githubCarCi, heldForTriage, MEMBER_LEFT, NOT_GRANTED, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
+import { buildBurst, buildCar, fixesOf, type BurstCar } from "./build.ts";
+import { CAR_FIX_NOTE, githubCarCi, heldForTriage, MEMBER_LEFT, NOT_GRANTED, PAUSED_NOTE, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
-import { handleFailures, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
+import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { handleOutside, isOutsidePush, pausedMembers, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
-import { advanceRepin, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
+import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
 import { aloneOf, forgetStale, staleRisk } from "./risk.ts";
 import { placesOf } from "./status.ts";
 import { sweep } from "./sweep.ts";
@@ -233,6 +233,9 @@ async function cutOver(ctx: PassCtx, train: Train): Promise<Train> {
 
 const START_TRY = /\(start try (\d+)\)/;
 
+/** A start of a car's CI that opened its integration PR. */
+type Started = Extract<Awaited<ReturnType<CarCi["start"]>>, { ok: true }>;
+
 /** The fixed refusals of a car's start, kept whole in its summary. */
 const fixedWhy = (error: string): string => (error === MEMBER_LEFT || error === NOT_GRANTED || error === TIP_MISSING ? error : oneLine(error));
 
@@ -258,7 +261,8 @@ function leftOf(ctx: PassCtx, queued: ReadonlyMap<number, string>, car: Car): Ca
  * for the red car it moved from, still runs (outside.ts triageMoved), a car below it that lost a member is rebuilt without it all
  * the same: the cars from it up, the moved car and the cars above it included, are repacked, and the moved car is rebuilt on top of
  * them with its triage kept (outside.ts rebuildUnder), so no PR waits in a car with one that left. Cars of one are the landing's own.
- * Returns the train after.
+ * Above a kept red car that waits for the car below within its hold (failure.ts holdsNewCarsOff), only the old cars' PRs are packed:
+ * the PRs waiting in no car are not stacked on it. Returns the train after.
  */
 export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
@@ -276,8 +280,11 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
       ctx.log(`  ${car.branch}: ${text}; left in its car until the triage of ${stack[stop]!.branch} ends`);
       return train;
     }
-    ctx.log(`  ${car.branch}: ${text}; rebuilt without ${gone.length === 1 ? "it" : "them"}`);
-    return await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)), pack: true });
+    // A red car below that waits for the car below it takes no waiting PR on top of it (as pass step 5 stacks no car on it).
+    let red: Car | undefined;
+    for (const c of stack.slice(0, idx)) if (await holdsNewCarsOff(ctx, train, c)) { red = c; break; }
+    ctx.log(`  ${car.branch}: ${text}; rebuilt without ${gone.length === 1 ? "it" : "them"}${red ? `; the waiting PRs stay out while ${red.branch} waits for the car below` : ""}`);
+    return await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)), pack: true, ...(red ? { keepWaiting: true } : {}) });
   }
   return train;
 }
@@ -287,10 +294,12 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
  * that left the queue was taken out by `leftQueue` before, except above a car waiting for its triage, which `leftQueue` leaves alone:
  * there the car is rebuilt here without it, and the cars above it. Likewise a moved car that lost a PR: a PR a moved red car's running
  * triage took out of the queue (failure.ts waitsForTriage) keeps the car waiting, and a moved car whose triage made a fix is rebuilt
- * with it before it starts (failure.ts rebuildWithTriageFix). A car whose tip is not in the git cache is rebuilt at once on its base
- * (the same members on the same base give the same tip), without counting a start try, once the base is in the cache; a base that
- * cannot be had counts as a try. Otherwise the start is tried again after each CAR_PUBLISH_RETRY_MIN period, and after
- * CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt. These rebuilds, and that of a failed
+ * with it before it starts (failure.ts rebuildWithTriageFix). A car whose tip is not in the git cache is built again at once on its
+ * base (the same members on the same base give the same tip) and started, without counting a start try, once the base is in the
+ * cache; the cars above it keep their PRs and runs. Only when a member left the queue (no start of the car would pass), that build
+ * gives another commit or fails, or the start still misses the tip, are it and the cars above rebuilt. A base that cannot be had
+ * counts as a try. Otherwise the start is tried again after
+ * each CAR_PUBLISH_RETRY_MIN period, and after CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt. These rebuilds, and that of a failed
  * repin, rebuild the cars one per old car; a moved car among them that waits for its triage is rebuilt in its place with its triage
  * kept (outside.ts rebuildUnder).
  * A car with a member held out of the queue only by a merge pause or unread pins (PassCtx.paused) stays unstarted, with no start
@@ -335,24 +344,43 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
     const delay = (CAR_PUBLISH_RETRY_MIN[Math.min(Math.max(tries - 1, 0), CAR_PUBLISH_RETRY_MIN.length - 1)] ?? 1) * 60_000;
     if (tries > 0 && ctx.now.getTime() - Date.parse(car.updatedAt) < delay) continue;
     const at = ctx.now.toISOString();
-    const r = await ctx.ci.start(car);
+    const opened = async (s: Started): Promise<void> => {
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: s.pr, fork: s.fork, prAt: s.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
+      train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? { ...c, state: "open", pr: s.pr, fork: s.fork, prAt: s.at, summary: null } : c)) };
+    };
+    let r = await ctx.ci.start(car);
     // A pause that started during the pass refuses the start (carGrant): it counts no start try either.
     if (!r.ok && r.error === NOT_GRANTED && (await pausedMembers(ctx, car.members)).length) {
       ctx.log(`  ${car.branch}: its CI starts once its PRs are back in the merge queue after the merge pause`);
       continue;
     }
     if (r.ok) {
-      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
-      train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? { ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null } : c)) };
+      await opened(r);
       continue;
     }
     let why = fixedWhy(r.error);
     if (r.error === TIP_MISSING) {
-      // Pushing again cannot bring the tip back; a rebuild on the same base makes the same commit again (the cars above it too, a
-      // moved car waiting for its triage kept in its place with its triage: outside.ts rebuildUnder).
+      // Pushing again cannot bring the tip back; building the car again on the same base makes the same commit again, which it
+      // starts at, the cars above it left running. Only when a member left the queue, that build gives another commit, or its start
+      // still misses the tip, are it and the cars above rebuilt (a moved car waiting for its triage kept in its place with its
+      // triage: outside.ts rebuildUnder).
       const missing = await baseMissing(ctx, stackOf(train), idx);
-      if (!missing) return await rebuildUnder(ctx, train, idx, car.base, { text: TIP_MISSING, cause: "silent" }, rebuild);
-      why = `${TIP_MISSING}, and ${missing}`;
+      if (!missing) {
+        // A car with a member that left cannot start: it goes to the rebuild, which drops that PR.
+        if (!gone.length && await buildAgain(ctx, car, rebuild)) {
+          await ctx.git.keepCar(car.id, car.tip, train.cars.map((c) => c.id));
+          ctx.log(`  ${car.branch}: ${TIP_MISSING}; built again at ${short(car.tip)}`);
+          r = await ctx.ci.start(car);
+          if (r.ok) {
+            await opened(r);
+            continue;
+          }
+        }
+        if (r.error === TIP_MISSING) return await rebuildUnder(ctx, train, idx, car.base, { text: TIP_MISSING, cause: "silent" }, rebuild);
+        why = fixedWhy(r.error);
+      } else {
+        why = `${TIP_MISSING}, and ${missing}`;
+      }
     }
     // A member that left or lost its grant shows in the queue by the next pass, which rebuilds without it.
     if (tries + 1 >= CAR_PUBLISH_TRIES) {
@@ -389,16 +417,37 @@ async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Pr
 }
 
 /**
+ * Builds car `car` again on its base with its members, as the rebuild would (outside.ts rebuildFrom, without a repin): whether that
+ * gives its tip again with every member merged, none put off, left unresolved or held. A build that fails gives false.
+ */
+async function buildAgain(ctx: PassCtx, car: Car, rebuild: RebuildOptions): Promise<boolean> {
+  try {
+    const repo = ctx.repo;
+    const who = rebuild.who ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
+    const resolution = resolutionLookup(ctx.db, repo, ctx.git);
+    const fix = carFixLookup(ctx.db, repo, ctx.git);
+    const authors = await queueAuthors(ctx.db, ctx.queue);
+    const built = await (rebuild.build ?? buildCar)(ctx.git, { repo, base: car.base, prs: car.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution, fix });
+    return built.tip === car.tip && !built.later.length && !built.unresolved.length && !built.held && built.merged.length === car.members.length;
+  } catch (e) {
+    ctx.log(`  ${car.branch}: could not be built again on ${short(car.base)}: ${errorOf(e)}`);
+    return false;
+  }
+}
+
+/**
  * A car whose repin failed: it is rebuilt without the members that change the moved pins, which go back to the queue with the
- * reason. From the second failed try for the same target, the first of them also asks the repo's maintainers (a merge refusal only
- * a person clears, repin-failed): a yes tries the repin again.
+ * reason. From the second failed try that counts against it (repin.ts advanceRepin), the first of them also asks the repo's
+ * maintainers (a merge refusal only a person clears, repin-failed), unless a question about those upstreams is open already: then
+ * the PRs are dropped with no question, and while it stays open the cars are built without them (repin.ts repinHook), so the rest
+ * of the car and the cars above it go on. A yes tries the repin again.
  */
 export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: Car, p: Extract<RepinProgress, { kind: "failed" }>, rebuild: RebuildOptions): Promise<Train> {
   const text = repinFailedText(p.plan, p.why);
   const drop = new Set(p.plan.movers.filter((n) => car.members.some((m) => m.number === n)));
   ctx.log(`  ${car.branch}: ${text}`);
   const after = await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop });
-  const asked = p.failures >= 2 ? car.members.find((m) => drop.has(m.number)) : undefined;
+  const asked = p.failures >= 2 && !await repinAsked(ctx.db, ctx.repo, p.plan) ? car.members.find((m) => drop.has(m.number)) : undefined;
   if (asked) await ctx.emit({ kind: "refused", item: key(ctx.repo, asked.number), head: asked.head, reason: text, canClear: false, repin: true });
   return after;
 }
@@ -566,7 +615,7 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
       cars.push({ ...car, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });
     } else {
-      // A tip missing from the cache counts no try: the next pass rebuilds the car at once.
+      // A tip missing from the cache counts no try: the next pass builds the car again at once.
       const summary = (r.error === TIP_MISSING ? `CI not started: ${TIP_MISSING}` : `CI not started (start try 1): ${fixedWhy(r.error)}`).slice(0, 400);
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: ${summary}`);
