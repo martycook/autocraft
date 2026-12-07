@@ -24,7 +24,7 @@ import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
-import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { countMerges, ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadOwnLogins, loadPermissions, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
@@ -70,6 +70,7 @@ import { aheadFor, ownRunner, runnerRoute, viewFor } from "../runner/core-route.
 import { loadQuiet } from "../data/security/index.ts";
 import { ownerOf } from "../owners.ts";
 import { isFork } from "../github/pushable.ts";
+import { rateLimited } from "../github/unsent.ts";
 import { githubIdentity, plainLogin } from "../github/identity.ts";
 import { reposKey, sharedRead } from "./pass-reads.ts";
 import { loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
@@ -142,7 +143,8 @@ const SENSITIVE_CACHE_MAX = 5_000;
 const sensitiveKey = (item: ItemKey, head: string): string => `${keyOf(item)}@${head}`;
 /**
  * The sensitive-content check's failed reads of a head's diff (neither GitHub nor git gave it), by the same key: how many, the
- * last reason and when it is read again (INFRA_BACKOFF_MS). In memory, as the reasons are: a restart reads the head again.
+ * last reason and when it is read again (INFRA_BACKOFF_MS). In memory, as the reasons are: a restart reads the head again. A read
+ * GitHub's rate limit refused is not counted.
  */
 const diffUnread = new Map<string, { failures: number; error: string; at: string; retryAt: string }>();
 /** A failed read counts until the item's tries are reset after it (an answer, new permissions): then the head is read afresh. */
@@ -208,6 +210,8 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   const reasons = await ({ ...realDeps(), ...o.deps }.sensitive)(item.repo, item.number, head).catch(() => null);
   if (!reasons) return;
   if (!Array.isArray(reasons)) {
+    // GitHub's rate limit refused the read: GitHub did not answer, as with `null`, so the head stays unread and nothing counts.
+    if (rateLimited(reasons.diffError)) return;
     const failures = (failed?.failures ?? 0) + 1;
     const backoff = INFRA_BACKOFF_MS[Math.min(failures, INFRA_BACKOFF_MS.length) - 1]!;
     if (!failed && diffUnread.size >= SENSITIVE_CACHE_MAX) { const oldest = diffUnread.keys().next().value; if (oldest !== undefined) diffUnread.delete(oldest); }
@@ -1501,13 +1505,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     prKeys.length ? loadOwnLogins(db) : Promise.resolve(new Set<string>()),
   ]));
   const ours = new Set([...selfLogins].map(plainLogin));
-  // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`).
+  // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`) at or after that ejection: a
+  // set-aside covers only the ejections made before it, so a second ejection at the same head holds the PR again.
   const aloneOf = new Map<string, { car: number; reason: string | null }>();
   for (const k of prKeys) {
     const head = headOfItem(k);
     if (!head) continue;
     const ref = headOf(k.repo, k.number, head), e = ejections.get(ref);
-    if (e && !released.has(ref)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
+    if (e && !ejectionReleased(released, ref, e)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
   }
   const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set([...aloneOf.values()].map((a) => a.car))]) : new Map<number, never>();
   // The ejected head joins no car again: it stays out until a new head, a set-aside or a carry. Once a ci-fix of this car ended at

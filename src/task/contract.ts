@@ -512,8 +512,14 @@ export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; 
  */
 export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result?: TaskResult; cannot?: CannotBlock; own?: true };
 /** A person-only blocker found during a task. */
-/** `layer`: for `infra-repeats`, the layer the newest end failed on, whose recovery ends the question (next.ts causeHolds). */
-export type CannotBlock = { rule: CannotRule; detail: string; layer?: InfraLayer };
+/**
+ * `layer`: for `infra-repeats`, the layer the newest end failed on, whose recovery ends the question (next.ts causeHolds).
+ * `onHead`: on a `fork-workflows` cannot, set only by a ci-fix whose change could not go onto the fork's own head (it does not
+ * apply there, or makes no difference there; src/task/kinds/ci-fix.ts changeOnHead), so no AutoCraft change waits to be pushed.
+ * `retried`: for `infra-repeats`, the streak's counts are already past the bound, so an earlier question of it was cleared and its
+ * extra try ended the same way (retry.ts); a recovery of `layer` no longer ends this question.
+ */
+export type CannotBlock = { rule: CannotRule; detail: string; layer?: InfraLayer; onHead?: true; retried?: true };
 /**
  * `movedTo`: on the github end of a run whose diff read found the PR's live head moved from the task's start head
  * (HeadMovedError, headMovedEnd), that live head. The reducer cancels the task on such an end instead of retrying it at the
@@ -577,7 +583,15 @@ export type UnreadEnd = { end: "unread"; head: string; error: string };
  * and the limit is below `bytes` (src/item/next.ts queuedHold); a write of the setting re-checks it. `error` says all of it.
  */
 export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "default"; bytes: number; limitBytes: number; setting: string; error: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd;
+/**
+ * AutoCraft's clone of the repo lacks objects of the commit the run was to be seeded with (`missing`), and a repair of the clone
+ * (src/build/clone-repair.ts, a fresh fetch of the commit) did not bring them (CloneIncompleteError). `head` and `on` as for
+ * SourceSizeEnd. No work try and no layer's failure, and no backoff: the task stays queued and the item waits on `paused`
+ * `clone:<repo>` while that head is still the one the task seeds at (src/item/next.ts queuedHold), so no new workspace fails on
+ * the same commit. `lacks` is how many objects are missing; `missing` holds only the first few ids. `error` says all of it.
+ */
+export type CloneIncompleteEnd = { end: "clone-incomplete"; head: string; on: "pr" | "default"; missing: string[]; lacks: number; error: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd;
 
 /**
  * The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff. When the head-moved event
@@ -617,6 +631,12 @@ export type TaskRun = {
   transcript: string | null;
   /** The default-branch head an update run pinned for its executions, which they merge again: set before the merge, replaced by the branch's tip when the branch no longer holds it; absent until the run's first execution. */
   mergedDefault?: string;
+  /**
+   * What the failing checks' logs a ci-fix run's session was given showed: the checks with no readable log, or null when a log
+   * was read; absent when the run recorded none. A resumed run that goes on in the workspace holding those logs takes it; one
+   * whose session starts again with logs read afresh records what those show instead.
+   */
+  noLogChecks?: string[] | null;
 };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */
@@ -630,7 +650,10 @@ export type RetryDecision =
   | { type: "failed-twice"; tries: number; why: string }
   /** A diff read that failed DIFF_UNREAD_MAX times at one head: the task ends and the item asks `cannot`. */
   | { type: "cannot"; block: CannotBlock }
-  /** A source over its size limit (SourceSizeEnd): the task is queued again with no backoff, and the item's wait holds it. */
+  /**
+   * A source over its size limit (SourceSizeEnd), or a commit AutoCraft's clone lacks objects of (CloneIncompleteEnd): the task is
+   * queued again with no backoff, and the item's wait holds it.
+   */
   | { type: "hold" };
 
 /**
@@ -642,8 +665,8 @@ export const INFRA_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_
 export const INFRA_FAILURES_MAX = INFRA_BACKOFF_MS.length + 1;
 /**
  * Where a task's infra retries end: the INFRA_SAME_MAX-th infra end of one task in a row with the same error (infraErrorKey),
- * or the INFRA_GIVE_UP_MAX-th infra end of any kind since the newest outcome or stop that went on, ends the task and asks a person
- * `cannot` (rule `infra-repeats`). A dropped or pending stop does not reset the count, nor does a new head or command (a new
+ * or the INFRA_GIVE_UP_MAX-th infra end of any kind since the newest outcome, stop that went on, or stop counted as a
+ * failed work try, ends the task and asks a person `cannot` (rule `infra-repeats`). A dropped or pending first stop does not reset the count, nor does a new head or command (a new
  * `triesSince`) while the task stays queued or running. Past the backoff series a task on a layer with a health check runs again
  * only once that check passes after its last failure; a layer with none (runner, call, lint, network) runs it again after the backoff alone (next.ts
  * queuedHold). So the same error again and again is most often the commit's or AutoCraft's, which another retry does not

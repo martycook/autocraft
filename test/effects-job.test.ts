@@ -18,7 +18,8 @@ import type { CarCi, TrainDeps } from "../src/merge/train/types.ts";
 import type { Querier } from "../src/mirror.ts";
 import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts";
 import { EFFECTS_AT_ONCE, enqueue, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
-import { effectsStep, effectsWork, MERGE_PASSES_AT_ONCE } from "../src/runner/core-steps.ts";
+import { effectsStep, effectsWork, emitPass, MERGE_PASSES_AT_ONCE } from "../src/runner/core-steps.ts";
+import { openBurst } from "../src/data/merge/train.ts";
 import { expectFlat } from "./helpers/query-count.ts";
 import { T0, T1, tmpdir, world, type World } from "./world-db.ts";
 
@@ -242,4 +243,26 @@ test("a merge pass started before its time is up stops between places, and later
   }
   await effectsStep(w.db, AT, { querier: null, merge, send: noWrites }, { timeUp: async () => false });
   assert.deepEqual([...merge.told].sort(([a], [b]) => a - b), Array.from({ length: n }, (_, i) => [i + 1, 1]), "each PR's place is told once");
+});
+
+test("a car that forms re-checks its members, not every PR waiting in the repo's queue", async () => {
+  const k = 2;
+  const cars: number[] = [];
+  let db: World["db"] | null = null;
+  await expectFlat(async (size) => {
+    const w = await setup(size);
+    // Each queued PR's final and pre-merge reviews are done at its head, so next() holds its merge on the queue, or on the car it joined.
+    for (let n = 1; n <= size; n++) for (const scope of ["final", "pre-merge"]) {
+      await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
+        VALUES ('app', ?, 'review', ?, 0, '{}', ?, 'done', 'replied', ?, ?)`).run(n, scope, `${n}`.padEnd(40, "a"), T0, T0);
+    }
+    const members = Array.from({ length: k }, (_, i) => ({ number: i + 1, head: `${i + 1}`.padEnd(40, "a"), resolved: false }));
+    const [car] = await openBurst(w.db, [{ repo: "app", base: "b".repeat(40), tip: "c".repeat(40), below: null, root: "b".repeat(40), members, state: "open" }], AT, "t");
+    cars.push(car!.id);
+    db = w.db;
+    const events = members.map((m) => ({ kind: "joined-car" as const, item: { repo: "app", number: m.number }, head: m.head, car: car!.id, place: { in: "car" as const, car: car!.id, index: 1, of: 1, minutesLeft: null } }));
+    return { db: w.db, run: () => emitPass(w.db, { events, batches: [{ repo: "app", batch: car!.id, change: "formed" }] }, AT) };
+  }, 4, 12);
+  const waits = await db!.prepare("SELECT number, wait_ref FROM item_state WHERE repo = 'app' AND number <= ? ORDER BY number").all(k);
+  assert.deepEqual(waits, Array.from({ length: k }, (_, i) => ({ number: i + 1, wait_ref: `batch:${cars[1]}` })), "the members wait on their car");
 });
