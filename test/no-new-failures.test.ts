@@ -282,21 +282,29 @@ test("a node:test PR failing only main's tests passes; a test failing only on th
 });
 
 test("a main read stored before the node:test parser is dropped once at startup and read again; a PR failing the same node:test test is then not new", { skip: sqliteOnly("reopens a database file; Postgres runs the same drop in migratePg") }, async () => {
-  const { headFailures, recordMainFailures } = await import("../src/mainci/no-new.ts");
+  const { headFailures } = await import("../src/mainci/no-new.ts");
+  const { emitMainCi } = await import("../src/mainci/emit.ts");
   const { loadMainFailures, loadPrHeadFailures } = await import("../src/data/merge/index.ts");
-  const { NODE_TEST_READS_DONE } = await import("../src/db/node-test-reads.ts");
+  const { MAIN_REREAD, NODE_TEST_READS_DONE } = await import("../src/db/node-test-reads.ts");
+  const { coreOn } = await import("./helpers/core.ts");
   mkdirSync(SCRATCH, { recursive: true });
   const dir = mkdtempSync(join(SCRATCH, "node-test-reads-"));
+  let db: Awaited<ReturnType<typeof connectDb>> | null = null;
   try {
     const path = join(dir, "m.db");
-    let db = await connectDb(path);
+    db = await connectDb(path);
     await putRepos(db, { name: "app" });
-    await db.run(db.k.insertInto("main_ci").values({ ...mainRow(main, "red", at), failing: JSON.stringify([{ name: "unit", url: null }]) }));
+    // `main` is an older red head than `later`: only the current head of a repo is read again when the poll settles it.
+    const earlier = "2026-11-28T00:00:00.000Z";
+    const mixed = "c".repeat(40);
+    await db.run(db.k.insertInto("main_ci").values({ ...mainRow(main, "red", earlier), failing: JSON.stringify([{ name: "unit", url: null }]) }));
+    await db.run(db.k.insertInto("main_ci").values({ ...mainRow(mixed, "red", earlier), failing: JSON.stringify([{ name: "unit", url: null }]) }));
     await db.run(db.k.insertInto("main_ci").values({ ...mainRow(later, "red", at), failing: JSON.stringify([{ name: "unit", url: null }]) }));
     // What the parser before node:test made of a failed `pnpm test`: a failed check that names nothing.
     const empty: CheckFailures = { steps: [{ step: "test", keys: [], targets: [], crash: false }], tests: [], summary: null, bad: null, runId: 3 };
     const rust: CheckFailures = { steps: [{ step: "test", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: 4 };
     await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { unit: empty }, reason: null, readAt: at });
+    await saveMainFailures(db, { repo: "app", headSha: mixed, state: "read", keys: { "linux / test": rust, unit: empty }, reason: null, readAt: at });
     await saveMainFailures(db, { repo: "app", headSha: later, state: "read", keys: { unit: rust }, reason: null, readAt: at });
     await savePrHeadFailures(db, { repo: "app", headSha: "n1", state: "read", keys: { unit: empty }, reason: null, readAt: at });
     const byCheck = [{ id: "check:unit", check: "unit" }];
@@ -306,31 +314,39 @@ test("a main read stored before the node:test parser is dropped once at startup 
     // The first connect of this database set the marker; without it the database stands for one stored before the parser.
     await db.run(db.k.deleteFrom("settings").where("key", "=", NODE_TEST_READS_DONE));
     await db.close();
+    db = null;
 
     db = await connectDb(path);
-    assert.equal(await loadMainFailures(db, "app", main), null, "main's read that names nothing is dropped");
+    for (const sha of [main, mixed]) {
+      const m = await loadMainFailures(db, "app", sha);
+      assert.deepEqual([m?.state, m?.reason, m?.keys], ["unread", MAIN_REREAD, {}], `main's read with a check that names nothing is dropped (${sha.slice(0, 1)})`);
+    }
     assert.equal(await loadPrHeadFailures(db, "app", "n1"), null, "a PR head's read that names nothing is dropped");
     assert.deepEqual((await loadMainFailures(db, "app", later))?.keys, { unit: rust }, "a Rust read stays");
     assert.ok(await db.get(db.k.selectFrom("settings").select("value").where("key", "=", NODE_TEST_READS_DONE)));
+    assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, byCheck, null, now, reading("n1")), "unknown", "a dropped main read waits to be read again");
     // Once only: a read that names nothing stored after the drop stays.
     await savePrHeadFailures(db, { repo: "app", headSha: "n9", state: "read", keys: { unit: empty }, reason: null, readAt: at });
     await db.close();
+    db = null;
     db = await connectDb(path);
     assert.ok(await loadPrHeadFailures(db, "app", "n9"));
 
     const fakeGh = async (args: string[]): Promise<string> => {
       const a = args.join(" ");
-      if (a.includes(`commits/${main}/check-runs`)) return JSON.stringify({ check_runs: [{ id: 7, name: "unit", status: "completed", conclusion: "failure", details_url: "https://github.com/o/app/actions/runs/30/job/7", started_at: at }] });
+      if (/commits\/[0-9a-f]{40}\/check-runs/.test(a)) return JSON.stringify({ check_runs: [{ id: 7, name: "unit", status: "completed", conclusion: "failure", details_url: "https://github.com/o/app/actions/runs/30/job/7", started_at: at }] });
       if (a.startsWith("run view 30")) return nodeLog({ ms: "36507.6", line: 62, stack: 73 }).split("\n").map((l) => `unit\tRun tests\t${l}`).join("\n");
       throw new Error(`unexpected gh ${a}`);
     };
-    assert.equal(await recordMainFailures(db, fakeGh, "app", main, new Date(now)), "read");
+    await coreOn(db);
+    await emitMainCi(db, { gh: fakeGh, nowMs: now });
     const read = (await loadMainFailures(db, "app", main))?.keys["unit"]?.tests ?? [];
-    assert.ok(read.length > 0, "main's head is read with the node:test parser");
+    assert.ok(read.length > 0, "the poll reads main's older head again with the node:test parser");
     assert.deepEqual(new Set(read), new Set(headFailures((await reading(main)()).failure)["unit"]!.tests));
+    assert.equal((await loadMainFailures(db, "app", mixed))?.state, "read");
     assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, byCheck, null, now, reading("n1")), true);
-    await db.close();
   } finally {
+    await db?.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

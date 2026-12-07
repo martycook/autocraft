@@ -16,6 +16,7 @@ import { slugOf } from "../owners.ts";
 import { CI_CHECK_NAME } from "../autoci/report.ts";
 import { loadCiStop } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
+import { MAIN_REREAD } from "../db/node-test-reads.ts";
 import type { FailingTest } from "../item/contract.ts";
 
 /**
@@ -209,7 +210,9 @@ async function setAt(db: Db, repo: string, sha: string, now: number): Promise<Se
   const stored = await loadMainFailures(db, repo, head?.head_sha ?? sha);
   if (stored?.state === "read") return failureIds(stored.keys);
   if (stored?.state === "gone") return new Set();
-  const since = Date.parse(head?.state_changed_at ?? stored?.readAt ?? "");
+  // A read from before the node:test parser, dropped once (src/db/node-test-reads.ts): it waits for the poll to read the head
+  // again from the drop on, not from when the head turned red.
+  const since = Date.parse(stored?.state === "unread" && stored.reason === MAIN_REREAD ? stored.readAt : head?.state_changed_at ?? stored?.readAt ?? "");
   return Number.isFinite(since) && now - since >= UNREAD_BOUND_MS ? "late" : "unknown";
 }
 

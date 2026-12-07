@@ -4,7 +4,7 @@
 // first, which re-plans those items too: a PR red only with an older head's failures goes on without waiting for that CI.
 import type { Db } from "../db/index.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
-import { loadMainFailures } from "../data/merge/index.ts";
+import { loadMainFailures, loadMainRereads } from "../data/merge/index.ts";
 import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { emit } from "../item/events.ts";
 import { failuresOf } from "../item/facts.ts";
@@ -66,5 +66,13 @@ export async function emitMainCi(db: Db, o: { gh?: Gh; nowMs?: number } = {}): P
     sent.set(repo, mark);
     n++;
   }
+  // Older red heads whose reads from before the node:test parser were dropped (src/db/node-test-reads.ts): nothing else reads them
+  // again. A read that stays unread is stored with its reason and not taken again; the rest wait for the next poll, as GitHub may be failing.
+  for (const r of await loadMainRereads(db, REREADS_PER_POLL)) {
+    if ((await recordMainFailures(db, o.gh ?? ghExec, r.repo, r.headSha, new Date(nowMs))) === "unread") break;
+  }
   return n;
 }
+
+/** Default-branch heads emitMainCi reads again per poll after the one-time drop of reads made before the node:test parser. */
+const REREADS_PER_POLL = 10;
