@@ -912,7 +912,8 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * runner with room or no other login with room, and the give-back counts toward no cool-off. That wait and the one for a runner
  * unable to take calls are separate: time in one counts nothing toward the other. On
  * the interactive lane a runner that no longer runs one, or a user who set their Interactive slots to 0, gives it back. A
- * runner refreshing its login or holding for its reserve (quota-held) with a known end (heldUntil) keeps the call instead, with
+ * runner refreshing its login or holding for its reserve (quota-held) with a known end (heldUntil, from the login's claude runners
+ * that offer the turn's tier; another runner's end does not count) keeps the call instead, with
  * no give-back, while that end comes before the call's time in the queue (`queuedMs`, given to the check) reaches `holdMs`; at
  * that limit a call that was kept goes back at once, and an end that passes without the runner taking calls again starts the
  * GIVE_BACK_AFTER_MS wait (a runner that stops taking calls during the hold starts it from then). A call kept because its runner
@@ -944,7 +945,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
     moves = !st.ok && (st.why === "busy" || st.why === "at-limit") && lane === "slots" && elsewhere !== undefined && await elsewhere(nowMs);
     why = st.ok || (full(st.why) && !moves) ? null : st.why;
     fault = !st.ok && st.fault ? st.fault : [];
-    until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs) : null;
+    until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs, { tier, accepted, workspace: true }) : null;
     if (why === null || moves !== moved) since = null;
     // A full runner takes calls again, so a hold before it is over.
     if (why === null || moves) ended = null;
@@ -988,7 +989,7 @@ const WHY_WORDS: Partial<Record<RunnerWhy, string>> = { offline: "offline", "not
 /**
  * giveBackCheck's check, given the time and the call's time in the queue so far; `unable`: the bound runner could not take the
  * call at the last look (or none was made yet), so the wait may end in a give-back; `holding`: the last check kept the call for
- * the known end of its runner's login refresh or usage hold (heldUntil), so the wait ends in no give-back before that end; `holdEnd`:
+ * the known end of its runner's login refresh or usage hold (heldUntil: of the login's claude runners that offer the turn's tier), so the wait ends in no give-back before that end; `holdEnd`:
  * that end, else null; `look`: looks now, whatever the time since the last look; `full`: every look found the bound runner full
  * (busy or at its Max calls at once; never for the own lane), so a call still queued at the caller's wait limit goes back
  * without counting toward a cool-off; `state`: the login's state at the last
