@@ -33,7 +33,7 @@ import { SourceTooLargeError } from "../build/source-limit.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
-import { giveBackCheck, loadPassRouter, runLane } from "../runner/core-route.ts";
+import { giveBackCheck, loadPassRouter, roomElsewhere, runLane } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
 import { buildTestLog } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
@@ -1428,6 +1428,15 @@ function turnLane(o: TurnRequest): { login: string; lane: ReturnType<typeof runL
   return { login, lane, own: lane === "own", interactive: lane === "interactive" };
 }
 
+/**
+ * Whether a turn may go back while its bound runner is full and another login could take the task (giveBackCheck `elsewhere`): a
+ * fresh first turn only, one that continues no harness session (no `resume`; an adopted call with no parent; `adoptedParent` is
+ * undefined when that call could not be read), in a slot. Never a sibling pass, nor a call on the own or interactive lane. Pure.
+ */
+export function rebindsWhenFull(o: Pick<TurnRequest, "resume" | "sibling" | "adopt">, lane: ReturnType<typeof runLane>, adoptedParent: number | null | undefined): boolean {
+  return o.resume === null && !o.sibling && lane === "slots" && (o.adopt === undefined || adoptedParent === null);
+}
+
 /** The workspace call one turn queues (a follow-up of `parent` when given): prompt, model, limits, servers and tools. */
 export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, parent: string | null): Promise<WorkspaceCallRequest> {
   const { login, own, interactive } = turnLane(o);
@@ -1474,7 +1483,10 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   // A turn whose runner is in any other state at that limit (room but not taking it, or offline or not ready for under 2 minutes)
   // ends as NO_ROOM, its error naming that state; so does an own-lane call, which uses no slots. A sibling pass
   // sets no queue limit and waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
-  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane, TURN_QUEUE_WAIT_MS);
+  // A fresh first turn (rebindsWhenFull) needs no harness session on its runner: while that runner is full and another login could
+  // take the task now (roomElsewhere), it goes back after GIVE_BACK_AFTER_MS as GIVEN_BACK, without a cool-off, and is bound again.
+  const adoptedParent = o.adopt === undefined ? null : (await loadCalls(db, [Number(o.adopt)])).get(Number(o.adopt))?.parentId;
+  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane, TURN_QUEUE_WAIT_MS, rebindsWhenFull(o, lane, adoptedParent) ? roomElsewhere(db, o.task, login) : undefined);
   // A follow-up waits for its session's runner while that runner is connected, as long as a fresh call would: the fresh call is
   // bound to the same runner.
   // While the call waits for a Task Runner, or one runs it, its job may park (src/runner/park.ts): the call's end, its return to the
