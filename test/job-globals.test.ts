@@ -38,6 +38,7 @@ const SCRIPT = "text of a script run elsewhere, not module state";
 const ALLOWED: Record<string, string> = {
   "agents/runs.ts:endWakers": KEYED,
   "autoci/index.ts:failures": KEYED,
+  "build/clone-repair.ts:running": PROCESS,
   "build/launcher.ts:pendingPods": KEYED,
   "build/workspace-build.ts:helperBuilds": CACHE,
   "build/workspace-build.ts:lanes": KEYED,
@@ -152,6 +153,7 @@ const ALLOWED: Record<string, string> = {
   "item/facts.ts:reviewIdReads": PROCESS,
   "item/step-stats.ts:origins": KEYED,
   "item/step-stats.ts:counts": PROCESS,
+  "loop-sections.ts:enterHook": PROCESS,
   "loop-sections.ts:lastTurn": PROCESS,
   "loop-sections.ts:on": PROCESS,
   "loop-sections.ts:scope": ALS,
@@ -220,6 +222,7 @@ const ALLOWED: Record<string, string> = {
   "sandbox/checkout.ts:pruning": PROCESS,
   "sandbox/checkout.ts:prunedAt": PROCESS,
   "sandbox/repo-docs.ts:heads": CACHE,
+  "sandbox/session-store.ts:pruning": PROCESS,
   "task/journal.ts:current": ALS,
   "transcripts/index.ts:sealer": SETUP,
   "transcripts/index.ts:busy": PROCESS,
