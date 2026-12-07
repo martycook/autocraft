@@ -125,7 +125,10 @@ async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional:
   if (reading.kind === "unread" && stored?.state === "read") return { keys: stored.keys };
   if (reading.kind === "unread") {
     const why = oneLine(reading.why);
-    await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: {}, reason: why, readAt: at });
+    // A head marked to be read again (src/db/node-test-reads.ts) keeps its mark and drop time while its log cannot be read for a
+    // passing reason, so the poll takes it again and the comparison keeps measuring its wait from the drop.
+    const rereading = !reading.permanent && stored?.state === "unread" && stored.reason === MAIN_REREAD;
+    await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: {}, reason: rereading ? MAIN_REREAD : why, readAt: rereading ? stored.readAt : at });
     return { why: `main's failure log: ${why}`, permanent: reading.permanent };
   }
   const keys = reading.kind === "failure" ? headFailures(reading.failure) : { ...(stored?.state === "read" ? stored.keys : {}) };

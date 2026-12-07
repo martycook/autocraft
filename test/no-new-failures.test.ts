@@ -339,6 +339,16 @@ test("a main read stored before the node:test parser is dropped once at startup 
       throw new Error(`unexpected gh ${a}`);
     };
     await coreOn(db);
+    // GitHub failing to serve a log for a passing reason keeps the mark and the drop time: the next poll takes the head again.
+    const dropped = await loadMainFailures(db, "app", main);
+    const failingGh = async (args: string[]): Promise<string> => {
+      if (args.join(" ").startsWith("run view 30")) throw new Error("HTTP 502: Bad Gateway");
+      return fakeGh(args);
+    };
+    await emitMainCi(db, { gh: failingGh, nowMs: now });
+    const waiting = await loadMainFailures(db, "app", main);
+    assert.deepEqual([waiting?.state, waiting?.reason, waiting?.readAt], ["unread", MAIN_REREAD, dropped?.readAt], "a re-read that stays unread keeps its mark and drop time");
+    assert.equal(await noNewFailures(db, "app", { head: "n1", base: main }, byCheck, null, now, reading("n1")), "unknown", "and the comparison still waits");
     await emitMainCi(db, { gh: fakeGh, nowMs: now });
     const read = (await loadMainFailures(db, "app", main))?.keys["unit"]?.tests ?? [];
     assert.ok(read.length > 0, "the poll reads main's older head again with the node:test parser");

@@ -55,11 +55,11 @@ export async function saveMainFailures(db: Db, f: MainFailures): Promise<void> {
   });
 }
 
-/** Up to `limit` default-branch heads whose read the one-time drop marked to be read again (src/db/node-test-reads.ts), oldest mark first. */
-export async function loadMainRereads(db: Db, limit: number): Promise<{ repo: string; headSha: string }[]> {
+/** Up to `limit` default-branch heads whose read the one-time drop marked to be read again (src/db/node-test-reads.ts) after `markedAfter` (an ISO time: an older mark is past the comparison's wait), oldest mark first. */
+export async function loadMainRereads(db: Db, limit: number, markedAfter: string): Promise<{ repo: string; headSha: string }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main_ci_failures as f").select(["f.repo", "f.head_sha"])
-    .where("f.state", "=", "unread").where("f.reason", "=", MAIN_REREAD).orderBy("f.read_at").orderBy("f.repo").orderBy("f.head_sha").limit(limit));
+    .where("f.state", "=", "unread").where("f.reason", "=", MAIN_REREAD).where("f.read_at", ">", markedAfter).orderBy("f.read_at").orderBy("f.repo").orderBy("f.head_sha").limit(limit));
   return rows.map((r) => ({ repo: r.repo, headSha: r.head_sha }));
 }
 

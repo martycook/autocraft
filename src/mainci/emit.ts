@@ -67,8 +67,9 @@ export async function emitMainCi(db: Db, o: { gh?: Gh; nowMs?: number } = {}): P
     n++;
   }
   // Older red heads whose reads from before the node:test parser were dropped (src/db/node-test-reads.ts): nothing else reads them
-  // again. A read that stays unread is stored with its reason and not taken again; the rest wait for the next poll, as GitHub may be failing.
-  for (const r of await loadMainRereads(db, REREADS_PER_POLL)) {
+  // again. A read that stays unread keeps its mark and is taken again next poll (up to the comparison's wait after the drop, when the
+  // head counts as late); the rest wait for the next poll too, as GitHub may be failing.
+  for (const r of await loadMainRereads(db, REREADS_PER_POLL, new Date(nowMs - UNREAD_BOUND_MS).toISOString())) {
     if ((await recordMainFailures(db, o.gh ?? ghExec, r.repo, r.headSha, new Date(nowMs))) === "unread") break;
   }
   return n;
